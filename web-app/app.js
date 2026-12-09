@@ -1,12 +1,12 @@
 // 1. Initialisation de l'APM Datadog (OBLIGATOIREMENT EN PREMIER)
 const tracer = require('dd-trace').init({
-  logInjection: true, // Injecte automatiquement les IDs de trace dans les logs
-  plugins: true // S'assure que tous les plugins d'intégration automatique (dont fetch/http) sont actifs
+  logInjection: true,
+  plugins: true
 });
 
 const express = require('express');
 const StatsD = require('hot-shots');
-const winston = require('winston'); // <-- Importation de Winston important pour correler traces & logs
+const winston = require('winston');
 
 // 2.1 Configuration du client DogStatsD pour les métriques
 const dogstatsd = new StatsD({
@@ -14,39 +14,55 @@ const dogstatsd = new StatsD({
   port: 8125
 });
 
-// 2.2 Configuration du Logger Winston 
+// 2.2 Configuration du Logger Winston
 const logger = winston.createLogger({
-  level: 'info', 
-  format: winston.format.combine( 
-    winston.format.timestamp(), 
-    winston.format.errors({ stack: true }), // Indispensable pour capturer la stack trace
-    winston.format.json() // Format final pour Datadog 
-  ), 
-  transports: [ 
-    new winston.transports.Console() 
+  level: 'info',
+  format: winston.format.combine(
+    winston.format.timestamp(),
+    winston.format.errors({ stack: true }),
+    winston.format.json()
+  ),
+  transports: [
+    new winston.transports.Console()
   ]
-});  
+});
 
 const app = express();
 const PORT = process.env.PORT || 3000;
 
-// 3. Middleware global : utilise Winston à la place de console.log
-app.use((req, res, next) => { 
-  res.on('finish', () => { 
-    const statusType = res.statusCode >= 400 ? 'warn' : 'info'; 
+// Intervalle de rechargement automatique de la page dans le navigateur (en secondes)
+const RELOAD_SECONDS = 60;
 
-    logger.log(statusType, `Requête ${req.method} ${req.originalUrl}`, { 
-      http_status: res.statusCode, 
-      http: { status_code: res.statusCode }, 
+// Modifie ces URLs si tu veux cibler une autre IP / un autre port
+const BACKEND_TEMP_URL = 'http://192.168.1.36:4001/Maison/temperature';
+const BACKEND_TARGET_URL = 'http://192.168.1.36:4001/Maison/temperature/cible';
+
+// Correspondance : id de la maison affichée -> id de la maison côté backend
+const BACKEND_HOUSE_MAPPING = {
+  1: '1',
+  2: '2',
+  3: '3'
+};
+
+app.use(express.json());
+
+// 3. Middleware global : logs structurés avec Winston
+app.use((req, res, next) => {
+  res.on('finish', () => {
+    const statusType = res.statusCode >= 400 ? 'error' : 'info';
+
+    logger.log(statusType, `Requête ${req.method} ${req.originalUrl}`, {
+      http_status: res.statusCode,
+      http: { status_code: res.statusCode },
       route: req.path,
       timestamp: new Date().toISOString(),
-      ...res.locals 
-    }); 
-  }); 
-  next(); 
+      ...res.locals
+    });
+  });
+  next();
 });
 
-// Liste des 3 conteneurs backend 
+// Liste des 3 conteneurs backend
 const backends = [
   'http://my-back-container-1:3000',
   'http://my-back-container-2:3000',
@@ -63,7 +79,6 @@ app.get('/', (req, res) => {
       <head>
         <meta charset="UTF-8">
         <title>Mon Application Web Observabilisée</title>
-        <!-- SDK Client Datadog RUM -->
         <script src="https://www.datadoghq-browser-agent.com/eu1/v5/datadog-rum.js"></script>
         <script>
           window.DD_RUM && window.DD_RUM.init({
@@ -84,6 +99,15 @@ app.get('/', (req, res) => {
       <body>
         <h1>Hello World !</h1>
         <p>L'application Node.js est pleinement connectée à Datadog.</p>
+        <p>Rechargement automatique du navigateur toutes les <span id="reload-seconds"></span> secondes.</p>
+
+        <script>
+          const RELOAD_SECONDS = ${RELOAD_SECONDS};
+          document.getElementById('reload-seconds').textContent = RELOAD_SECONDS;
+          setInterval(() => {
+            window.location.reload();
+          }, RELOAD_SECONDS * 1000);
+        </script>
       </body>
     </html>
   `);
@@ -91,15 +115,15 @@ app.get('/', (req, res) => {
 
 app.get('/appel_back', async (req, res) => {
   let targetBackend = '';
-  
+
   try {
     const randomIndex = Math.floor(Math.random() * backends.length);
     targetBackend = backends[randomIndex];
 
-    logger.info(`[Front] Appel envoyé vers : ${targetBackend}`, { targetBackend }); 
-    
+    logger.info(`[Front] Appel envoyé vers : ${targetBackend}`, { targetBackend });
+
     const response = await fetch(`${targetBackend}/back_appel`);
-    
+
     if (!response.ok) {
       throw new Error(`Erreur HTTP : ${response.status}`);
     }
@@ -108,21 +132,20 @@ app.get('/appel_back', async (req, res) => {
     res.send(`Appel du serveur ${targetBackend} - ${data}`);
 
   } catch (error) {
-    logger.error(`[Front] Erreur lors de l'appel vers ${targetBackend} : ${error.message}`, { 
-      error: { 
-        message: error.message, 
-        kind: error.name, 
-        stack: error.stack 
-      }, 
-      target_backend: targetBackend 
+    logger.error(`[Front] Erreur lors de l'appel vers ${targetBackend} : ${error.message}`, {
+      error: {
+        message: error.message,
+        kind: error.name,
+        stack: error.stack
+      },
+      target_backend: targetBackend
     });
 
-    res.status(500).send(`Erreur lors de l'appel au back : ${targetBackend} - ${error.message}`); 
+    res.status(500).send(`Erreur lors de l'appel au back : ${targetBackend} - ${error.message}`);
   }
 });
 
-
-app.get('/temperature', async (req, res, next) => {
+app.get('/temperature', async (req, res) => {
   const serviceName = process.env.DD_SERVICE || 'my-node-app-1';
   const match = serviceName.match(/\d+$/);
   const containerId = match ? parseInt(match[0], 10) : 1;
@@ -134,13 +157,10 @@ app.get('/temperature', async (req, res, next) => {
 
   for (let i = startHouse; i <= endHouse; i++) {
     const temperature = parseFloat((Math.random() * (25 - 15) + 15).toFixed(2));
-    
-    // Format demandé : Numéro de maison - Numéro du conteneur (ex: 11-2)
     const nomMaison = `${i}-${containerId}`;
 
-    // IMPORTANT : On l'ajoute dans l'objet Winston pour qu'il devienne une facette Datadog
-    logger.info(`Température mesurée pour Maison ${nomMaison} : ${temperature} °C`, { 
-      temperature, 
+    logger.info(`Température mesurée pour Maison ${nomMaison} : ${temperature} °C`, {
+      temperature,
       Maison: nomMaison,
       container: serviceName
     });
@@ -148,7 +168,7 @@ app.get('/temperature', async (req, res, next) => {
     const tags = ['env:production', `Maison:${nomMaison}`, `container:${serviceName}`];
     dogstatsd.gauge('app.temperature', temperature, tags, (error) => {
       if (error) {
-        console.error(`Erreur DogStatsD pour Maison ${nomMaison} :`, error);
+        logger.error(`Erreur DogStatsD pour Maison ${nomMaison} : ${error.message}`, { error });
       }
     });
 
@@ -156,6 +176,46 @@ app.get('/temperature', async (req, res, next) => {
   }
 
   res.send(`[${serviceName}] Tranche mesurée avec succès :\n\n` + summary.join('\n'));
+});
+
+// Relais routes Maison vers les conteneurs backend
+app.get('/Maison/temperature', async (req, res) => {
+  const id = req.query.id || 'default';
+  const targetBackend = backends[Math.floor(Math.random() * backends.length)];
+
+  try {
+    const response = await fetch(`${targetBackend}/Maison/temperature?id=${encodeURIComponent(id)}`);
+    const data = await response.json();
+    logger.info('[Front] Consultation /Maison/temperature relayée', { targetBackend, maisonId: id });
+    res.status(response.status).json(data);
+  } catch (error) {
+    logger.error('[Front] Erreur relais /Maison/temperature', {
+      targetBackend,
+      error: { message: error.message, kind: error.name, stack: error.stack }
+    });
+    res.status(502).json({ error: error.message });
+  }
+});
+
+app.post('/Maison/temperature/cible', async (req, res) => {
+  const targetBackend = backends[Math.floor(Math.random() * backends.length)];
+
+  try {
+    const response = await fetch(`${targetBackend}/Maison/temperature/cible`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(req.body || {})
+    });
+    const data = await response.json();
+    logger.info('[Front] Mise à jour cible /Maison/temperature/cible relayée', { targetBackend, body: req.body });
+    res.status(response.status).json(data);
+  } catch (error) {
+    logger.error('[Front] Erreur relais /Maison/temperature/cible', {
+      targetBackend,
+      error: { message: error.message, kind: error.name, stack: error.stack }
+    });
+    res.status(502).json({ error: error.message });
+  }
 });
 
 // --- Liste des maisons avec état Marche/Arrêt ---
@@ -167,12 +227,61 @@ const houses = [
   { id: 5, name: 'Maison 5', currentTemp: 20.0, targetTemp: 20.0, isOn: true }
 ];
 
-// --- Route GET /thermostat ---
-app.get('/thermostat', (req, res) => {
+async function fetchBackendTemp(backendHouseId) {
+  const response = await fetch(
+    `${BACKEND_TEMP_URL}?id=${encodeURIComponent(backendHouseId)}`,
+    { signal: AbortSignal.timeout(3000) }
+  );
+
+  if (!response.ok) {
+    throw new Error(`Erreur HTTP ${response.status} pour id=${backendHouseId}`);
+  }
+
+  const data = await response.json();
+  const rawTemp = data.currentTemp ?? data.temperature ?? data.temp;
+  const parsedTemp = Number(rawTemp);
+
+  if (Number.isNaN(parsedTemp)) {
+    throw new Error(`Température invalide reçue pour id=${backendHouseId}`);
+  }
+
+  return parsedTemp;
+}
+
+async function syncDisplayedHousesTemps(displayedHouses) {
+  await Promise.all(
+    displayedHouses.map(async (house) => {
+      const sourceId = BACKEND_HOUSE_MAPPING[house.id];
+      if (!sourceId) return;
+
+      try {
+        house.currentTemp = await fetchBackendTemp(sourceId);
+        logger.info('Température actuelle synchronisée', {
+          houseId: house.id,
+          houseName: house.name,
+          backendHouseId: sourceId,
+          currentTemp: house.currentTemp
+        });
+      } catch (error) {
+        logger.error('Échec synchronisation température maison', {
+          houseId: house.id,
+          backendHouseId: sourceId,
+          error: error.message
+        });
+      }
+    })
+  );
+}
+
+// --- Route GET /thermostat (3 maisons : 1 -> 1, 2 -> 2, 3 -> 3) ---
+app.get('/thermostat', async (req, res) => {
+  const displayedHouses = houses.slice(0, 3);
+  await syncDisplayedHousesTemps(displayedHouses);
+
   logger.info('Requête GET /thermostat', {
     route: '/thermostat',
-    housesCount: houses.length,
-    houses: houses.map(h => ({
+    housesCount: displayedHouses.length,
+    houses: displayedHouses.map(h => ({
       id: h.id,
       name: h.name,
       currentTemp: h.currentTemp,
@@ -182,7 +291,7 @@ app.get('/thermostat', (req, res) => {
     }))
   });
 
-  const housesHtml = houses.map(h => `
+  const housesHtml = displayedHouses.map(h => `
     <div style="border: 1px solid #ddd; padding: 15px; margin-bottom: 10px; border-radius: 5px; max-width: 400px;">
       <h3>${h.name}</h3>
       <p>État du chauffage : <strong id="status-${h.id}" style="color: ${h.isOn ? '#28a745' : '#dc3545'};">${h.isOn ? 'Marche (On)' : 'Arrêt (Off)'}</strong></p>
@@ -202,7 +311,8 @@ app.get('/thermostat', (req, res) => {
         <meta charset="UTF-8">
         <title>Gestion du Thermostat</title>
         <script>
-          const housesData = ${JSON.stringify(houses)};
+          const RELOAD_SECONDS = ${RELOAD_SECONDS};
+          const housesData = ${JSON.stringify(displayedHouses)};
 
           function adjustTemp(id, delta) {
             const house = housesData.find(h => h.id === id);
@@ -241,31 +351,37 @@ app.get('/thermostat', (req, res) => {
                 })
               })
               .then(r => r.json())
-              .then(() => {
+              .then((data) => {
                 const etatTexte = house.isOn ? 'Marche (On)' : 'Arrêt (Off)';
-                alert('Validation enregistrée pour ' + house.name + ' — État : ' + etatTexte + ' | Température cible : ' + house.targetTemp + ' °C');
+                const syncMsg = data.backendSynced ? ' (envoyé au backend)' : ' (local uniquement)';
+                alert('Validation enregistrée pour ' + house.name + ' — État : ' + etatTexte + ' | Température cible : ' + house.targetTemp + ' °C' + syncMsg);
               });
             }
           }
+
+          setInterval(() => {
+            window.location.reload();
+          }, RELOAD_SECONDS * 1000);
         </script>
       </head>
       <body style="font-family: Arial, sans-serif; margin: 40px;">
         <h1>Gestion du Chauffage - Thermostat</h1>
         <p>Ajustez les températures cibles et l'état Marche/Arrêt pour chaque maison :</p>
         ${housesHtml}
+        <p style="color: #555; font-size: 0.9em;">Rechargement automatique du navigateur toutes les ${RELOAD_SECONDS} secondes.</p>
         <p style="margin-top: 20px;"><a href="/">Retour à l'accueil</a></p>
       </body>
     </html>
   `);
 });
 
-// --- Route POST /thermostat/update (enregistrement + logs + métriques Datadog) ---
-app.post('/thermostat/update', (req, res) => {
+// --- Route POST /thermostat/update (validation : local + backend + logs + métriques) ---
+app.post('/thermostat/update', async (req, res) => {
   const { id, targetTemp, isOn } = req.body;
   const house = houses.find(h => h.id === Number(id));
 
   if (!house) {
-    logger.warn('Modification thermostat : maison introuvable', { id });
+    logger.error('Modification thermostat : maison introuvable', { id });
     return res.status(404).json({ error: 'Maison non trouvée' });
   }
 
@@ -276,6 +392,49 @@ app.post('/thermostat/update', (req, res) => {
     house.isOn = isOn;
   }
 
+  const sourceId = BACKEND_HOUSE_MAPPING[house.id] || String(house.id);
+  let backendResponse = null;
+  let backendSynced = false;
+
+  try {
+    const response = await fetch(BACKEND_TARGET_URL, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        id: sourceId,
+        targetTemp: house.targetTemp,
+        isOn: house.isOn
+      }),
+      signal: AbortSignal.timeout(3000)
+    });
+
+    const contentType = response.headers.get('content-type') || '';
+    backendResponse = contentType.includes('application/json')
+      ? await response.json()
+      : await response.text();
+
+    if (!response.ok) {
+      throw new Error(`Erreur HTTP ${response.status} depuis le backend`);
+    }
+
+    backendSynced = true;
+    logger.info('Température cible envoyée au backend avec succès', {
+      route: '/thermostat/update',
+      houseId: house.id,
+      backendHouseId: sourceId,
+      targetTemp: house.targetTemp,
+      isOn: house.isOn
+    });
+  } catch (error) {
+    logger.error('Échec envoi température cible au backend', {
+      route: '/thermostat/update',
+      houseId: house.id,
+      backendHouseId: sourceId,
+      targetTemp: house.targetTemp,
+      error: error.message
+    });
+  }
+
   logger.info('Modification thermostat enregistrée', {
     route: '/thermostat/update',
     houseId: house.id,
@@ -283,18 +442,40 @@ app.post('/thermostat/update', (req, res) => {
     currentTemp: house.currentTemp,
     targetTemp: house.targetTemp,
     isOn: house.isOn,
-    etat: house.isOn ? 'allume' : 'eteint'
+    etat: house.isOn ? 'allume' : 'eteint',
+    backendSynced
   });
 
-  const tags = [`env:production`, `maison:${house.name}`, `etat:${house.isOn ? 'allume' : 'eteint'}`];
+  const tags = [
+    'env:production',
+    `maison:${house.name}`,
+    `etat:${house.isOn ? 'allume' : 'eteint'}`
+  ];
   dogstatsd.gauge('thermostat.target_temp', house.targetTemp, tags);
   dogstatsd.gauge('thermostat.is_on', house.isOn ? 1 : 0, tags);
 
-  res.json({ ok: true, house });
+  res.locals.backendSynced = backendSynced;
+  res.locals.houseId = house.id;
+
+  if (!backendSynced) {
+    return res.status(500).json({
+      ok: false,
+      house,
+      backendSynced: false,
+      error: 'Échec de synchronisation avec le backend'
+    });
+  }
+
+  res.json({
+    ok: true,
+    house,
+    backendSynced,
+    backendResponse
+  });
 });
 
 // Gestionnaire 404
-app.use((req, res, next) => {
+app.use((req, res) => {
   res.status(404).send(`
     <!DOCTYPE html>
     <html lang="fr">
@@ -311,10 +492,9 @@ app.use((req, res, next) => {
 });
 
 // Démarrage du serveur
-app.listen(PORT, () => { 
+app.listen(PORT, () => {
   logger.info(`Serveur démarré avec succès sur le port ${PORT}`, {
     port: PORT,
-    service: process.env.DD_SERVICE 
-  }); 
+    service: process.env.DD_SERVICE
+  });
 });
-
