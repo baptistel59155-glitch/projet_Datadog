@@ -33,9 +33,13 @@ const PORT = process.env.PORT || 3000;
 // Intervalle de rechargement automatique de la page dans le navigateur (en secondes)
 const RELOAD_SECONDS = 60;
 
-// Modifie ces URLs si tu veux cibler une autre IP / un autre port
-const BACKEND_TEMP_URL = 'http://192.168.1.36:4001/Maison/temperature';
-const BACKEND_TARGET_URL = 'http://192.168.1.36:4001/Maison/temperature/cible';
+// Diminution progressive de température quand le chauffage est éteint ou en panne
+const MIN_OFF_TEMP = 15.0;
+const COOLING_STEP = 0.2;
+
+// URLs du backend sur 10.31.28.210:4001
+const BACKEND_TEMP_URL = 'http://10.31.28.210:4001/Maison/temperature';
+const BACKEND_TARGET_URL = 'http://10.31.28.210:4001/Maison/temperature/cible';
 
 // Correspondance : id de la maison affichée -> id de la maison côté backend
 const BACKEND_HOUSE_MAPPING = {
@@ -43,6 +47,22 @@ const BACKEND_HOUSE_MAPPING = {
   2: '2',
   3: '3'
 };
+
+const VALID_STATUSES = ['allume', 'eteint', 'en_panne'];
+
+function normalizeStatus(value) {
+  return VALID_STATUSES.includes(value) ? value : 'eteint';
+}
+
+function getStatusDisplay(status) {
+  if (status === 'en_panne') {
+    return { label: 'En panne', color: '#fd7e14' };
+  }
+  if (status === 'allume') {
+    return { label: 'Allumé', color: '#28a745' };
+  }
+  return { label: 'Éteint', color: '#dc3545' };
+}
 
 app.use(express.json());
 
@@ -218,13 +238,13 @@ app.post('/Maison/temperature/cible', async (req, res) => {
   }
 });
 
-// --- Liste des maisons avec état Marche/Arrêt ---
+// --- Liste des maisons avec statut unique (allume | eteint | en_panne) ---
 const houses = [
-  { id: 1, name: 'Maison 1', currentTemp: 19.5, targetTemp: 20.0, isOn: true },
-  { id: 2, name: 'Maison 2', currentTemp: 18.0, targetTemp: 19.0, isOn: true },
-  { id: 3, name: 'Maison 3', currentTemp: 21.2, targetTemp: 21.0, isOn: false },
-  { id: 4, name: 'Maison 4', currentTemp: 17.5, targetTemp: 18.5, isOn: true },
-  { id: 5, name: 'Maison 5', currentTemp: 20.0, targetTemp: 20.0, isOn: true }
+  { id: 1, name: 'Maison 1', currentTemp: 19.5, targetTemp: 20.0, statut: 'allume' },
+  { id: 2, name: 'Maison 2', currentTemp: 18.0, targetTemp: 19.0, statut: 'allume' },
+  { id: 3, name: 'Maison 3', currentTemp: 21.2, targetTemp: 21.0, statut: 'eteint' },
+  { id: 4, name: 'Maison 4', currentTemp: 17.5, targetTemp: 18.5, statut: 'allume' },
+  { id: 5, name: 'Maison 5', currentTemp: 20.0, targetTemp: 20.0, statut: 'allume' }
 ];
 
 async function fetchBackendTemp(backendHouseId) {
@@ -251,6 +271,8 @@ async function fetchBackendTemp(backendHouseId) {
 async function syncDisplayedHousesTemps(displayedHouses) {
   await Promise.all(
     displayedHouses.map(async (house) => {
+      if (house.statut !== 'allume') return;
+
       const sourceId = BACKEND_HOUSE_MAPPING[house.id];
       if (!sourceId) return;
 
@@ -260,7 +282,9 @@ async function syncDisplayedHousesTemps(displayedHouses) {
           houseId: house.id,
           houseName: house.name,
           backendHouseId: sourceId,
-          currentTemp: house.currentTemp
+          currentTemp: house.currentTemp,
+          targetTemp: house.targetTemp,
+          statut: house.statut
         });
       } catch (error) {
         logger.error('Échec synchronisation température maison', {
@@ -273,10 +297,31 @@ async function syncDisplayedHousesTemps(displayedHouses) {
   );
 }
 
+function updateOffHousesTemp(displayedHouses) {
+  displayedHouses.forEach((house) => {
+    if (house.statut !== 'allume' && house.currentTemp > MIN_OFF_TEMP) {
+      const nextTemp = Math.max(
+        MIN_OFF_TEMP,
+        Number((house.currentTemp - COOLING_STEP).toFixed(1))
+      );
+      house.currentTemp = nextTemp;
+
+      logger.info('Diminution progressive température (chauffage éteint ou en panne)', {
+        houseId: house.id,
+        houseName: house.name,
+        currentTemp: house.currentTemp,
+        targetTemp: house.targetTemp,
+        statut: house.statut
+      });
+    }
+  });
+}
+
 // --- Route GET /thermostat (3 maisons : 1 -> 1, 2 -> 2, 3 -> 3) ---
 app.get('/thermostat', async (req, res) => {
   const displayedHouses = houses.slice(0, 3);
   await syncDisplayedHousesTemps(displayedHouses);
+  updateOffHousesTemp(displayedHouses);
 
   logger.info('Requête GET /thermostat', {
     route: '/thermostat',
@@ -286,23 +331,32 @@ app.get('/thermostat', async (req, res) => {
       name: h.name,
       currentTemp: h.currentTemp,
       targetTemp: h.targetTemp,
-      isOn: h.isOn,
-      etat: h.isOn ? 'allume' : 'eteint'
+      statut: h.statut
     }))
   });
 
-  const housesHtml = displayedHouses.map(h => `
-    <div style="border: 1px solid #ddd; padding: 15px; margin-bottom: 10px; border-radius: 5px; max-width: 400px;">
-      <h3>${h.name}</h3>
-      <p>État du chauffage : <strong id="status-${h.id}" style="color: ${h.isOn ? '#28a745' : '#dc3545'};">${h.isOn ? 'Marche (On)' : 'Arrêt (Off)'}</strong></p>
-      <p>Température actuelle : <strong>${h.currentTemp} °C</strong></p>
-      <p>Température souhaitée : <span id="target-${h.id}">${h.targetTemp}</span> °C</p>
-      <button onclick="adjustTemp(${h.id}, -0.5)">-</button>
-      <button onclick="adjustTemp(${h.id}, 0.5)">+</button>
-      <button id="power-btn-${h.id}" onclick="togglePower(${h.id})" style="margin-left: 10px; background-color: ${h.isOn ? '#dc3545' : '#007bff'}; color: white; border: none; padding: 5px 10px; cursor: pointer; border-radius: 3px;">${h.isOn ? 'Arrêter (Off)' : 'Allumer (On)'}</button>
-      <button onclick="validateTemp(${h.id})" style="margin-left: 10px; background-color: #28a745; color: white; border: none; padding: 5px 10px; cursor: pointer; border-radius: 3px;">Valider</button>
-    </div>
-  `).join('');
+  const housesHtml = displayedHouses.map(h => {
+    const display = getStatusDisplay(h.statut);
+
+    return `
+      <div style="border: 1px solid #ddd; padding: 15px; margin-bottom: 10px; border-radius: 5px; max-width: 520px;">
+        <h3>${h.name}</h3>
+        <p>Statut : <strong id="status-${h.id}" style="color: ${display.color};">${display.label}</strong></p>
+        <p>Température actuelle : <strong>${h.currentTemp} °C</strong></p>
+        <p>Température souhaitée : <span id="target-${h.id}">${h.targetTemp}</span> °C</p>
+        <div style="margin-top: 10px;">
+          <button onclick="adjustTemp(${h.id}, -0.5)">-</button>
+          <button onclick="adjustTemp(${h.id}, 0.5)">+</button>
+          <select id="status-select-${h.id}" onchange="changeStatus(${h.id}, this.value)" style="margin-left: 10px; padding: 5px 8px; border-radius: 3px; border: 1px solid #ccc;">
+            <option value="allume" ${h.statut === 'allume' ? 'selected' : ''}>Allumé</option>
+            <option value="eteint" ${h.statut === 'eteint' ? 'selected' : ''}>Éteint</option>
+            <option value="en_panne" ${h.statut === 'en_panne' ? 'selected' : ''}>En panne</option>
+          </select>
+          <button onclick="validateTemp(${h.id})" style="margin-left: 10px; background-color: #28a745; color: white; border: none; padding: 5px 10px; cursor: pointer; border-radius: 3px;">Valider</button>
+        </div>
+      </div>
+    `;
+  }).join('');
 
   res.send(`
     <!DOCTYPE html>
@@ -314,6 +368,30 @@ app.get('/thermostat', async (req, res) => {
           const RELOAD_SECONDS = ${RELOAD_SECONDS};
           const housesData = ${JSON.stringify(displayedHouses)};
 
+          function getStatusInfo(statut) {
+            if (statut === 'en_panne') {
+              return { key: 'en_panne', label: 'En panne', color: '#fd7e14' };
+            }
+            if (statut === 'allume') {
+              return { key: 'allume', label: 'Allumé', color: '#28a745' };
+            }
+            return { key: 'eteint', label: 'Éteint', color: '#dc3545' };
+          }
+
+          function renderHouseState(house) {
+            const info = getStatusInfo(house.statut);
+            const statusEl = document.getElementById('status-' + house.id);
+            const selectEl = document.getElementById('status-select-' + house.id);
+
+            if (statusEl) {
+              statusEl.innerText = info.label;
+              statusEl.style.color = info.color;
+            }
+            if (selectEl) {
+              selectEl.value = info.key;
+            }
+          }
+
           function adjustTemp(id, delta) {
             const house = housesData.find(h => h.id === id);
             if (house) {
@@ -322,20 +400,11 @@ app.get('/thermostat', async (req, res) => {
             }
           }
 
-          function togglePower(id) {
+          function changeStatus(id, nextStatus) {
             const house = housesData.find(h => h.id === id);
-            if (house) {
-              house.isOn = !house.isOn;
-
-              const statusEl = document.getElementById('status-' + id);
-              const btnEl = document.getElementById('power-btn-' + id);
-
-              statusEl.innerText = house.isOn ? 'Marche (On)' : 'Arrêt (Off)';
-              statusEl.style.color = house.isOn ? '#28a745' : '#dc3545';
-
-              btnEl.innerText = house.isOn ? 'Arrêter (Off)' : 'Allumer (On)';
-              btnEl.style.backgroundColor = house.isOn ? '#dc3545' : '#007bff';
-            }
+            if (!house) return;
+            house.statut = nextStatus;
+            renderHouseState(house);
           }
 
           function validateTemp(id) {
@@ -347,14 +416,14 @@ app.get('/thermostat', async (req, res) => {
                 body: JSON.stringify({
                   id: house.id,
                   targetTemp: house.targetTemp,
-                  isOn: house.isOn
+                  statut: house.statut
                 })
               })
               .then(r => r.json())
               .then((data) => {
-                const etatTexte = house.isOn ? 'Marche (On)' : 'Arrêt (Off)';
+                const info = getStatusInfo(house.statut);
                 const syncMsg = data.backendSynced ? ' (envoyé au backend)' : ' (local uniquement)';
-                alert('Validation enregistrée pour ' + house.name + ' — État : ' + etatTexte + ' | Température cible : ' + house.targetTemp + ' °C' + syncMsg);
+                alert('Validation enregistrée pour ' + house.name + ' — Statut : ' + info.label + ' | Température cible : ' + house.targetTemp + ' °C' + syncMsg);
               });
             }
           }
@@ -366,7 +435,7 @@ app.get('/thermostat', async (req, res) => {
       </head>
       <body style="font-family: Arial, sans-serif; margin: 40px;">
         <h1>Gestion du Chauffage - Thermostat</h1>
-        <p>Ajustez les températures cibles et l'état Marche/Arrêt pour chaque maison :</p>
+        <p>Ajustez la température cible et choisissez le statut de chaque maison :</p>
         ${housesHtml}
         <p style="color: #555; font-size: 0.9em;">Rechargement automatique du navigateur toutes les ${RELOAD_SECONDS} secondes.</p>
         <p style="margin-top: 20px;"><a href="/">Retour à l'accueil</a></p>
@@ -375,9 +444,9 @@ app.get('/thermostat', async (req, res) => {
   `);
 });
 
-// --- Route POST /thermostat/update (validation : local + backend + logs + métriques) ---
+// --- Route POST /thermostat/update (validation : local + backend + log statut + métriques) ---
 app.post('/thermostat/update', async (req, res) => {
-  const { id, targetTemp, isOn } = req.body;
+  const { id, targetTemp, statut } = req.body;
   const house = houses.find(h => h.id === Number(id));
 
   if (!house) {
@@ -385,11 +454,46 @@ app.post('/thermostat/update', async (req, res) => {
     return res.status(404).json({ error: 'Maison non trouvée' });
   }
 
+  const prevStatus = house.statut;
+
   if (typeof targetTemp === 'number') {
     house.targetTemp = targetTemp;
   }
-  if (typeof isOn === 'boolean') {
-    house.isOn = isOn;
+  if (typeof statut === 'string' && VALID_STATUSES.includes(statut)) {
+    house.statut = normalizeStatus(statut);
+  }
+
+  const etat = house.statut;
+
+  // Log spécial dès que le statut change (allumé, éteint, en panne)
+  if (etat !== prevStatus) {
+    const logStatutPayload = {
+      route: '/thermostat/update',
+      type: 'changement_statut',
+      houseId: house.id,
+      maison: house.name,
+      temperature_actuelle: house.currentTemp,
+      temperature_demandee: house.targetTemp,
+      statut: etat,
+      ancien_statut: prevStatus
+    };
+
+    if (etat === 'en_panne') {
+      logger.error(
+        `Log statut — ${house.name} | Statut : En panne | Température actuelle : ${house.currentTemp} °C | Température demandée : ${house.targetTemp} °C`,
+        logStatutPayload
+      );
+    } else if (etat === 'allume') {
+      logger.info(
+        `Log statut — ${house.name} | Statut : Allumé | Température actuelle : ${house.currentTemp} °C | Température demandée : ${house.targetTemp} °C`,
+        logStatutPayload
+      );
+    } else if (etat === 'eteint') {
+      logger.info(
+        `Log statut — ${house.name} | Statut : Éteint | Température actuelle : ${house.currentTemp} °C | Température demandée : ${house.targetTemp} °C`,
+        logStatutPayload
+      );
+    }
   }
 
   const sourceId = BACKEND_HOUSE_MAPPING[house.id] || String(house.id);
@@ -403,7 +507,7 @@ app.post('/thermostat/update', async (req, res) => {
       body: JSON.stringify({
         id: sourceId,
         targetTemp: house.targetTemp,
-        isOn: house.isOn
+        statut: house.statut
       }),
       signal: AbortSignal.timeout(3000)
     });
@@ -421,16 +525,21 @@ app.post('/thermostat/update', async (req, res) => {
     logger.info('Température cible envoyée au backend avec succès', {
       route: '/thermostat/update',
       houseId: house.id,
+      maison: house.name,
       backendHouseId: sourceId,
-      targetTemp: house.targetTemp,
-      isOn: house.isOn
+      temperature_actuelle: house.currentTemp,
+      temperature_demandee: house.targetTemp,
+      statut: etat
     });
   } catch (error) {
     logger.error('Échec envoi température cible au backend', {
       route: '/thermostat/update',
       houseId: house.id,
+      maison: house.name,
       backendHouseId: sourceId,
-      targetTemp: house.targetTemp,
+      temperature_actuelle: house.currentTemp,
+      temperature_demandee: house.targetTemp,
+      statut: etat,
       error: error.message
     });
   }
@@ -438,24 +547,27 @@ app.post('/thermostat/update', async (req, res) => {
   logger.info('Modification thermostat enregistrée', {
     route: '/thermostat/update',
     houseId: house.id,
-    houseName: house.name,
-    currentTemp: house.currentTemp,
-    targetTemp: house.targetTemp,
-    isOn: house.isOn,
-    etat: house.isOn ? 'allume' : 'eteint',
+    maison: house.name,
+    temperature_actuelle: house.currentTemp,
+    temperature_demandee: house.targetTemp,
+    statut: etat,
     backendSynced
   });
 
   const tags = [
     'env:production',
     `maison:${house.name}`,
-    `etat:${house.isOn ? 'allume' : 'eteint'}`
+    `statut:${etat}`
   ];
   dogstatsd.gauge('thermostat.target_temp', house.targetTemp, tags);
-  dogstatsd.gauge('thermostat.is_on', house.isOn ? 1 : 0, tags);
+  dogstatsd.gauge('thermostat.statut', etat === 'allume' ? 1 : 0, tags);
 
   res.locals.backendSynced = backendSynced;
   res.locals.houseId = house.id;
+  res.locals.maison = house.name;
+  res.locals.temperature_actuelle = house.currentTemp;
+  res.locals.temperature_demandee = house.targetTemp;
+  res.locals.statut = etat;
 
   if (!backendSynced) {
     return res.status(500).json({
