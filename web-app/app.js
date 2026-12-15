@@ -55,11 +55,14 @@ function normalizeStatus(value) {
 }
 
 function getStatusDisplay(status) {
-  if (status === 'en_panne') {
-    return { label: 'En panne', color: '#fd7e14' };
+  if (status === 'en_panne' || status === 'coupure_courant') {
+    return { label: status === 'coupure_courant' ? 'Coupure électrique' : 'En panne', color: '#fd7e14' };
   }
   if (status === 'allume') {
     return { label: 'Allumé', color: '#28a745' };
+  }
+  if (status === 'surconsommation') {
+    return { label: 'Surconsommation', color: '#ffc107' };
   }
   return { label: 'Éteint', color: '#dc3545' };
 }
@@ -584,6 +587,172 @@ app.post('/thermostat/update', async (req, res) => {
     backendSynced,
     backendResponse
   });
+});
+
+// --- Ajout /conso_energie ---
+app.post('/conso_energie/equipement', async (req, res) => {
+  const payload = JSON.stringify(req.body || {});
+  const results = await Promise.allSettled(
+    backends.map(async (url) => {
+      const r = await fetch(`${url}/conso_energie/equipement`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: payload,
+        signal: AbortSignal.timeout(3000)
+      });
+      const json = await r.json();
+      if (!r.ok) throw new Error(json.error || `HTTP ${r.status}`);
+      return json;
+    })
+  );
+  const ok = results.find((r) => r.status === 'fulfilled');
+  if (!ok) return res.status(502).json({ error: 'Aucun backend disponible' });
+  const m = ok.value.maison || ok.value.house;
+  const maisonId = m?.maisonId || m?.id;
+  const watts = Number(m?.activeWattsTotal ?? m?.totalWatts ?? 0);
+  if (m && m.metricsSent) {
+    dogstatsd.gauge('front.conso_energie.watts', watts, [
+      'env:production',
+      `maison:${maisonId}`,
+      `statut:${m.statut}`
+    ]);
+  }
+  res.json(ok.value);
+});
+
+app.post('/conso_energie/statut', async (req, res) => {
+  const payload = JSON.stringify(req.body || {});
+  const results = await Promise.allSettled(
+    backends.map(async (url) => {
+      const r = await fetch(`${url}/conso_energie/statut`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: payload,
+        signal: AbortSignal.timeout(3000)
+      });
+      const json = await r.json();
+      if (!r.ok) throw new Error(json.error || `HTTP ${r.status}`);
+      return json;
+    })
+  );
+  const ok = results.find((r) => r.status === 'fulfilled');
+  if (!ok) return res.status(502).json({ error: 'Aucun backend disponible' });
+  const m = ok.value.maison || ok.value.house;
+  const maisonId = m?.maisonId || m?.id;
+  const watts = Number(m?.activeWattsTotal ?? m?.totalWatts ?? 0);
+  if (m && m.metricsSent) {
+    dogstatsd.gauge('front.conso_energie.watts', watts, [
+      'env:production',
+      `maison:${maisonId}`,
+      `statut:${m.statut}`
+    ]);
+  }
+  res.json(ok.value);
+});
+
+app.get('/conso_energie', async (req, res) => {
+  const targetBackend = backends[Math.floor(Math.random() * backends.length)];
+  try {
+    const r = await fetch(`${targetBackend}/conso_energie`, { signal: AbortSignal.timeout(3000) });
+    if (!r.ok) throw new Error(`HTTP ${r.status}`);
+    const data = await r.json();
+    const list = Array.isArray(data.houses) ? data.houses : (Array.isArray(data.maisons) ? data.maisons : []);
+
+    list.forEach((m) => {
+      const maisonId = m.maisonId || m.id;
+      const watts = Number(m.activeWattsTotal ?? m.totalWatts ?? 0);
+      if (m.metricsSent) {
+        dogstatsd.gauge('front.conso_energie.watts', watts, [
+          'env:production',
+          `maison:${maisonId}`,
+          `statut:${m.statut}`
+        ]);
+      }
+    });
+
+    const cardsHtml = list.map((m) => {
+      const maisonId = m.maisonId || m.id;
+      const watts = Number(m.activeWattsTotal ?? m.totalWatts ?? 0);
+      const display = getStatusDisplay(m.statut);
+      const eq = m.equipments || {};
+      const keys = ['chauffage', 'television', 'eclairage'];
+
+      const eqHtml = keys.map((k) => {
+        const item = eq[k] || { label: k, on: true, watts: 0, nominalWatts: 0 };
+        return `
+          <li style="margin-bottom: 8px; display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;">
+            <span>
+              <strong>${item.label}</strong> : <strong>${item.watts} W</strong> (${item.nominalWatts} W nominal)
+              — <span>${item.on ? 'Allumé' : 'Éteint'}</span>
+            </span>
+            <button onclick="toggleEq('${maisonId}', '${k}', ${!item.on})" style="padding: 4px 10px; cursor: pointer; border-radius: 3px; border: 1px solid #ccc; background: #f8f9fa;">
+              ${item.on ? 'Éteindre' : 'Allumer'}
+            </button>
+          </li>
+        `;
+      }).join('');
+
+      return `
+        <div style="border: 1px solid #ddd; padding: 18px; margin-bottom: 14px; border-radius: 5px; max-width: 680px;">
+          <h3 style="margin-top: 0;">${m.name}</h3>
+          <p>Statut : <strong id="status-${maisonId}" style="color: ${display.color};">${display.label}</strong></p>
+          <p>Consommation totale : <strong>${watts} W</strong></p>
+          <p>Métriques : <strong>${m.metricsSent ? 'Actives' : 'Stoppées'}</strong></p>
+          <ul style="margin: 12px 0; padding-left: 20px;">${eqHtml}</ul>
+          <div style="margin-top: 12px;">
+            <select id="status-select-${maisonId}" onchange="setStatut('${maisonId}', this.value)" style="padding: 5px 8px; border-radius: 3px; border: 1px solid #ccc;">
+              <option value="allume" ${m.statut === 'allume' ? 'selected' : ''}>Allumé</option>
+              <option value="eteint" ${m.statut === 'eteint' ? 'selected' : ''}>Éteint</option>
+              <option value="surconsommation" ${m.statut === 'surconsommation' ? 'selected' : ''}>Surconsommation</option>
+              <option value="coupure_courant" ${m.statut === 'coupure_courant' ? 'selected' : ''}>Coupure électrique</option>
+            </select>
+          </div>
+        </div>
+      `;
+    }).join('');
+
+    res.send(`
+      <!DOCTYPE html>
+      <html lang="fr">
+        <head>
+          <meta charset="UTF-8">
+          <title>Consommation Énergie</title>
+          <script>
+            const RELOAD_SECONDS = ${RELOAD_SECONDS};
+
+            function toggleEq(id, equipment, on) {
+              fetch('/conso_energie/equipement', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ id, equipment, on })
+              }).then(() => window.location.reload());
+            }
+
+            function setStatut(id, statut) {
+              fetch('/conso_energie/statut', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ id, statut })
+              }).then(() => window.location.reload());
+            }
+
+            setInterval(() => {
+              window.location.reload();
+            }, RELOAD_SECONDS * 1000);
+          </script>
+        </head>
+        <body style="font-family: Arial, sans-serif; margin: 40px;">
+          <h1>Consommation Énergie (4 maisons)</h1>
+          <p>Consultez la consommation électrique et l'état des équipements de chaque maison :</p>
+          ${cardsHtml}
+          <p style="color: #555; font-size: 0.9em;">Rechargement automatique du navigateur toutes les ${RELOAD_SECONDS} secondes.</p>
+          <p style="margin-top: 20px;"><a href="/">Retour à l'accueil</a></p>
+        </body>
+      </html>
+    `);
+  } catch (err) {
+    res.status(502).json({ error: err.message });
+  }
 });
 
 // Gestionnaire 404
