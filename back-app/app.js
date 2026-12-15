@@ -1,259 +1,259 @@
 // 1. Initialisation de l'APM Datadog (OBLIGATOIREMENT EN PREMIER)
 const tracer = require('dd-trace').init({
-  logInjection: true, // Injecte automatiquement les IDs de trace dans les logs
-  plugins: true // S'assure que tous les plugins d'intégration automatique (dont fetch/http) sont actifs
+  logInjection: true,
+  plugins: true
 });
 
 const express = require('express');
 const StatsD = require('hot-shots');
-const winston = require('winston'); // <-- Importation de Winston important pour correler traces & logs
-const fs = require('fs');
-const path = require('path');
+const winston = require('winston');
 
-// 2.1 Configuration du client DogStatsD pour les métriques
+const app = express();
+const PORT = process.env.PORT || 3000;
+const WINDOW_MINUTES = 5;
+
 const dogstatsd = new StatsD({
   host: process.env.DD_AGENT_HOST || 'localhost',
-  port: 8125,
-  prefix: 'myapp.'
+  port: 8125
 });
 
-// 2.2 Configuration du Logger Winston
 const logger = winston.createLogger({
-  // level: 'debug', pour Afficher les logs du plus bas (debug) au plus haut niveau
   level: 'info',
   format: winston.format.combine(
     winston.format.timestamp(),
-    winston.format.errors({ stack: true }), // Indispensable pour capturer la stack trace
-    winston.format.json() // Format final pour Datadog
+    winston.format.errors({ stack: true }),
+    winston.format.json()
   ),
   transports: [
     new winston.transports.Console()
   ]
 });
 
-const app = express();
-const PORT = process.env.PORT || 3000;
-
 app.use(express.json());
 
-// Configuration centralisée des routes Maison : +0.2 / -0.2 °C toutes les 5 secondes (5000 ms)
-const MAISON_CONFIG = {
-  defaultTemp: Number(process.env.MAISON_DEFAULT_TEMP ?? 19),
-  step: Number(process.env.MAISON_STEP ?? 0.2),
-  intervalMs: Number(process.env.MAISON_INTERVAL_MS ?? 5000),
-  storagePath: process.env.MAISON_STORAGE_PATH || path.join(__dirname, 'data', 'maisons.json')
-};
+const VALID_ENERGY_STATUSES = ['allume', 'eteint', 'surconsommation', 'coupure_courant'];
+const VALID_EQUIPMENTS = ['chauffage', 'television', 'eclairage'];
 
-function loadMaisonsState() {
-  try {
-    if (fs.existsSync(MAISON_CONFIG.storagePath)) {
-      const raw = fs.readFileSync(MAISON_CONFIG.storagePath, 'utf8');
-      const parsed = JSON.parse(raw);
-      if (parsed && typeof parsed === 'object') {
-        return parsed;
-      }
+function createDefaultHouses() {
+  return [1, 2, 3, 4].map((id) => ({
+    maisonId: String(id),
+    name: `Maison ${id}`,
+    profile: { rooms: 5, occupants: 3, country: 'FR' },
+    statut: 'allume',
+    metricsSent: true,
+    windowMinutes: WINDOW_MINUTES,
+    initialValue: 0,
+    activeWattsTotal: 0,
+    estimated5MinKwh: 0,
+    totalCumulativeKwh: 0,
+    updatedAt: new Date().toISOString(),
+    equipments: {
+      chauffage: { label: 'Chauffage', on: true, watts: 0, nominalWatts: 1500, estimated5MinKwh: 0 },
+      television: { label: 'Télévision', on: true, watts: 0, nominalWatts: 120, estimated5MinKwh: 0 },
+      eclairage: { label: 'Éclairage', on: true, watts: 0, nominalWatts: 160, estimated5MinKwh: 0 }
     }
-  } catch (err) {
-    logger.error('Erreur lors du chargement de la persistance Maison', {
-      error: { message: err.message, kind: err.name, stack: err.stack }
-    });
-  }
-  return {};
+  }));
 }
 
-function saveMaisonsState(state) {
-  try {
-    fs.mkdirSync(path.dirname(MAISON_CONFIG.storagePath), { recursive: true });
-    fs.writeFileSync(MAISON_CONFIG.storagePath, JSON.stringify(state, null, 2), 'utf8');
-  } catch (err) {
-    logger.error('Erreur lors de la sauvegarde de la persistance Maison', {
-      error: { message: err.message, kind: err.name, stack: err.stack }
-    });
+let energyHouses = createDefaultHouses();
+
+function computeHouseSnapshot(house, { accumulate = true } = {}) {
+  const statut = VALID_ENERGY_STATUSES.includes(house.statut) ? house.statut : 'allume';
+  const isPowerCut = statut === 'coupure_courant';
+  const metricsSent = !isPowerCut;
+
+  const baseEquipments = {
+    chauffage: {
+      label: 'Chauffage',
+      on: house.equipments?.chauffage?.on ?? true,
+      nominalWatts: house.equipments?.chauffage?.nominalWatts ?? 1500
+    },
+    television: {
+      label: 'Télévision',
+      on: house.equipments?.television?.on ?? true,
+      nominalWatts: house.equipments?.television?.nominalWatts ?? 120
+    },
+    eclairage: {
+      label: 'Éclairage',
+      on: house.equipments?.eclairage?.on ?? true,
+      nominalWatts: house.equipments?.eclairage?.nominalWatts ?? 160
+    }
+  };
+
+  let statusMultiplier = 1;
+  if (statut === 'surconsommation') {
+    statusMultiplier = 2.5;
+  } else if (statut === 'eteint' || isPowerCut) {
+    statusMultiplier = 0;
   }
-}
 
-const maisonsState = loadMaisonsState();
+  const equipments = {};
+  let activeWattsTotal = 0;
+  let estimated5MinKwh = 0;
 
-function getOrCreateMaison(maisonId) {
-  const key = String(maisonId);
-  if (!maisonsState[key]) {
-    maisonsState[key] = {
-      id: key,
-      currentTemp: MAISON_CONFIG.defaultTemp,
-      targetTemp: MAISON_CONFIG.defaultTemp,
-      updatedAt: new Date().toISOString()
+  for (const key of VALID_EQUIPMENTS) {
+    const eqCfg = baseEquipments[key];
+    const isEqActive = !isPowerCut && Boolean(eqCfg.on) && statusMultiplier > 0;
+    const jitter = isEqActive ? (0.85 + Math.random() * 0.3) : 0;
+    const watts = Number((eqCfg.nominalWatts * statusMultiplier * jitter).toFixed(2));
+    const eqKwh = Number(((watts / 1000) * (WINDOW_MINUTES / 60)).toFixed(6));
+
+    equipments[key] = {
+      label: eqCfg.label,
+      on: Boolean(eqCfg.on),
+      watts,
+      nominalWatts: eqCfg.nominalWatts,
+      estimated5MinKwh: eqKwh
     };
-    saveMaisonsState(maisonsState);
+
+    activeWattsTotal = Number((activeWattsTotal + watts).toFixed(2));
+    estimated5MinKwh = Number((estimated5MinKwh + eqKwh).toFixed(6));
   }
-  return maisonsState[key];
+
+  if (accumulate && metricsSent) {
+    house.totalCumulativeKwh = Number((house.totalCumulativeKwh + estimated5MinKwh).toFixed(6));
+  }
+
+  house.statut = statut;
+  house.metricsSent = metricsSent;
+  house.windowMinutes = WINDOW_MINUTES;
+  house.activeWattsTotal = activeWattsTotal;
+  house.estimated5MinKwh = estimated5MinKwh;
+  house.equipments = equipments;
+  house.updatedAt = new Date().toISOString();
+
+  // Arrêt de l'envoi des métriques pour la maison en coupure électrique
+  if (metricsSent) {
+    const tags = [
+      'env:production',
+      `maison:${house.maisonId}`,
+      `statut:${house.statut}`
+    ];
+    dogstatsd.gauge('back.conso_energie.5min_kwh', house.estimated5MinKwh, tags);
+    dogstatsd.gauge('back.conso_energie.watts', house.activeWattsTotal, tags);
+
+    for (const key of VALID_EQUIPMENTS) {
+      dogstatsd.gauge('back.conso_energie.equipement.watts', equipments[key].watts, [
+        ...tags,
+        `equipement:${key}`
+      ]);
+    }
+  }
+
+  return { ...house, equipments: { ...equipments } };
 }
 
-// 4. Middleware global : utilise Winston à la place de console.log
-app.use((req, res, next) => {
-  res.on('finish', () => {
-    const statusType = res.statusCode >= 400 ? 'warn' : 'info';
-    logger.log(statusType, `Requête ${req.method} ${req.originalUrl}`, {
-      message: `Requête ${req.method} ${req.originalUrl}`,
-      http_status: res.statusCode,
-      http: {
-        status_code: res.statusCode
-      },
-      route: req.path,
-      timestamp: new Date().toISOString()
-    });
-  });
-  next();
+app.get('/back_appel', (req, res) => {
+  res.send(`OK depuis ${process.env.DD_SERVICE || 'my-back-app'}`);
 });
 
-app.get('/back_appel', async (req, res) => {
-  if (process.env.DD_SERVICE === 'my-node-back-2') {
-    await new Promise(resolve => setTimeout(resolve, 2000));
+app.get('/Maison/temperature', (req, res) => {
+  const id = String(req.query.id || '1');
+  res.json({ id, currentTemp: 20.0, temperature: 20.0 });
+});
+
+app.post('/Maison/temperature/cible', (req, res) => {
+  res.json({ ok: true, received: req.body || {} });
+});
+
+app.get('/conso_energie', (req, res) => {
+  if (req.query.init !== undefined) {
+    energyHouses = createDefaultHouses();
   }
 
-  logger.info('Traitement de la requête reçue sur le serveur back', {
-    route: req.path,
-    method: req.method,
-    service: process.env.DD_SERVICE
-  });
-  res.send(` ${process.env.DD_SERVICE} - Réponse du serveur back reçue avec succès !`);
-});
+  const filterId = req.query.id ? String(req.query.id) : null;
+  const targetList = filterId
+    ? energyHouses.filter((h) => h.maisonId === filterId)
+    : energyHouses;
 
-// 5. Route de test d'erreur (pour visualiser les exceptions dans l'APM Datadog)
-app.get('/error', (req, res) => {
-  throw new Error("C'est une erreur de test volontaire pour Datadog APM !");
-});
+  if (targetList.length === 0) {
+    return res.status(404).json({ error: `Maison ${filterId} introuvable` });
+  }
 
-// Routes Maison : 1. Récupérer la température actuelle d'une maison
-app.get('/Maison/temperature', (req, res) => {
-  const maisonId = req.query.id || 'default';
-  const maison = getOrCreateMaison(maisonId);
+  const snapshots = targetList.map((h) => computeHouseSnapshot(h, { accumulate: true }));
 
-  logger.info('Consultation température Maison', {
-    route: req.path,
-    maisonId: maison.id,
-    currentTemp: maison.currentTemp,
-    targetTemp: maison.targetTemp
+  logger.info('[Back] GET /conso_energie', {
+    count: snapshots.length,
+    filterId
   });
 
-  dogstatsd.gauge('maison.temperature.current', maison.currentTemp, [
-    `maison:${maison.id}`,
-    `service:${process.env.DD_SERVICE || 'back-app'}`
-  ]);
+  if (filterId) {
+    return res.json(snapshots[0]);
+  }
 
   res.json({
-    maisonId: maison.id,
-    currentTemp: maison.currentTemp,
-    targetTemp: maison.targetTemp,
-    step: MAISON_CONFIG.step,
-    intervalMs: MAISON_CONFIG.intervalMs
+    windowMinutes: WINDOW_MINUTES,
+    houses: snapshots
   });
 });
 
-// Routes Maison : 2. Mettre à jour la température cible
-app.post('/Maison/temperature/cible', (req, res) => {
-  const { id, targetTemp } = req.body || {};
-  const maisonId = id || req.query.id || 'default';
+app.post('/conso_energie/statut', (req, res) => {
+  const id = String(req.body?.id ?? '');
+  const nextStatut = String(req.body?.statut ?? '');
 
-  if (typeof targetTemp !== 'number' || Number.isNaN(targetTemp)) {
-    logger.warn('Cible de température invalide pour Maison', {
-      route: req.path,
-      maisonId,
-      targetTemp
-    });
-    return res.status(400).json({ error: 'targetTemp doit être un nombre valide' });
+  if (!VALID_ENERGY_STATUSES.includes(nextStatut)) {
+    return res.status(400).json({ error: 'Statut invalide' });
   }
 
-  const maison = getOrCreateMaison(maisonId);
-  maison.targetTemp = Number(targetTemp.toFixed(2));
-  maison.updatedAt = new Date().toISOString();
-  saveMaisonsState(maisonsState);
+  const house = energyHouses.find((h) => h.maisonId === id);
+  if (!house) {
+    return res.status(404).json({ error: `Maison ${id} introuvable` });
+  }
 
-  logger.info('Nouvelle température cible enregistrée pour Maison', {
-    route: req.path,
-    maisonId: maison.id,
-    currentTemp: maison.currentTemp,
-    targetTemp: maison.targetTemp,
-    step: MAISON_CONFIG.step,
-    intervalMs: MAISON_CONFIG.intervalMs
+  const ancienStatut = house.statut;
+  house.statut = nextStatut;
+  const snapshot = computeHouseSnapshot(house, { accumulate: false });
+
+  logger.info('[Back] POST /conso_energie/statut mis à jour', {
+    maisonId: house.maisonId,
+    ancienStatut,
+    nouveauStatut: house.statut,
+    metricsSent: house.metricsSent
   });
-
-  dogstatsd.gauge('maison.temperature.target', maison.targetTemp, [
-    `maison:${maison.id}`,
-    `service:${process.env.DD_SERVICE || 'back-app'}`
-  ]);
-  dogstatsd.increment('maison.temperature.target_updates', 1, [
-    `maison:${maison.id}`
-  ]);
 
   res.json({
     ok: true,
-    maisonId: maison.id,
-    currentTemp: maison.currentTemp,
-    targetTemp: maison.targetTemp,
-    step: MAISON_CONFIG.step,
-    intervalMs: MAISON_CONFIG.intervalMs
+    house: snapshot
   });
 });
 
-// Progression périodique par paliers de 0.2 °C toutes les 5 secondes vers la température cible
-setInterval(() => {
-  const absStep = Math.abs(MAISON_CONFIG.step);
-  if (absStep === 0) return;
+app.post('/conso_energie/equipement', (req, res) => {
+  const id = String(req.body?.id ?? '');
+  const equipmentKey = String(req.body?.equipment ?? '');
+  const on = Boolean(req.body?.on);
 
-  for (const maison of Object.values(maisonsState)) {
-    const diff = maison.targetTemp - maison.currentTemp;
-    if (Math.abs(diff) < 1e-9) continue;
-
-    const nextTemp =
-      Math.abs(diff) <= absStep
-        ? maison.targetTemp
-        : maison.currentTemp + Math.sign(diff) * absStep;
-
-    maison.currentTemp = Number(nextTemp.toFixed(2));
-    maison.updatedAt = new Date().toISOString();
-    saveMaisonsState(maisonsState);
-
-    const tags = [
-      `maison:${maison.id}`,
-      `service:${process.env.DD_SERVICE || 'back-app'}`
-    ];
-
-    dogstatsd.gauge('maison.temperature.current', maison.currentTemp, tags);
-    dogstatsd.increment('maison.temperature.steps', 1, tags);
-
-    logger.info('Évolution progressive de la température Maison', {
-      maisonId: maison.id,
-      currentTemp: maison.currentTemp,
-      targetTemp: maison.targetTemp,
-      step: absStep,
-      intervalMs: MAISON_CONFIG.intervalMs
-    });
+  if (!VALID_EQUIPMENTS.includes(equipmentKey)) {
+    return res.status(400).json({ error: 'Équipement invalide' });
   }
-}, MAISON_CONFIG.intervalMs);
 
-// 6. Gestionnaire 404 (À placer TOUT À LA FIN, après toutes les routes valides)
-app.use((req, res, next) => {
-  res.status(404).send(`
-    <!DOCTYPE html>
-    <html lang="fr">
-      <head>
-        <meta charset="UTF-8">
-        <title>Erreur 404 - Page non trouvée</title>
-      </head>
-      <body>
-        <h1>404 - Introuvable</h1>
-        <p>La ressource <code>${req.originalUrl}</code> demandée n'existe pas.</p>
-      </body>
-    </html>
-  `);
+  const house = energyHouses.find((h) => h.maisonId === id);
+  if (!house) {
+    return res.status(404).json({ error: `Maison ${id} introuvable` });
+  }
+
+  if (!house.equipments[equipmentKey]) {
+    return res.status(404).json({ error: 'Équipement introuvable' });
+  }
+
+  house.equipments[equipmentKey].on = on;
+  const snapshot = computeHouseSnapshot(house, { accumulate: false });
+
+  logger.info('[Back] POST /conso_energie/equipement mis à jour', {
+    maisonId: house.maisonId,
+    equipment: equipmentKey,
+    on,
+    activeWattsTotal: snapshot.activeWattsTotal
+  });
+
+  res.json({
+    ok: true,
+    house: snapshot
+  });
 });
 
-// 7. Démarrage du serveur
 app.listen(PORT, () => {
-  logger.info(`Serveur démarré avec succès sur le port ${PORT}`, {
+  logger.info(`Backend démarré sur le port ${PORT}`, {
     port: PORT,
-    service: process.env.DD_SERVICE,
-    step: MAISON_CONFIG.step,
-    intervalMs: MAISON_CONFIG.intervalMs
+    service: process.env.DD_SERVICE || 'my-back-app'
   });
 });
